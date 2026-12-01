@@ -10,6 +10,7 @@ Combining captures:
 from __future__ import annotations
 
 import datetime as dt
+import os
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -17,6 +18,9 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from .output import read_capture
 
 CACHE = "cache"
+# An index is only reported as unused when its counters have run at least this long on every
+# member holding it (index usage counters reset on restart and on index creation).
+MIN_OBSERVATION_DAYS = 7
 C_IN = "bytes currently in the cache"
 C_READ = "bytes read into cache"
 C_WRITE = "bytes written from cache"
@@ -328,7 +332,7 @@ class Analysis:
                     a["inCache"] += (_get(last, CACHE, C_IN) or 0) if last else 0
         return list(acc.values())
 
-    def node_rows(self) -> List[List[Any]]:
+    def node_state(self) -> List[Dict[str, Any]]:
         """Point-in-time node state from each member's serverStatus in the node
         snapshot (newest capture wins). Node time series belong to FTDC."""
         newest: Dict[str, Tuple[dt.datetime, Dict[str, Any]]] = {}
@@ -340,19 +344,27 @@ class Analysis:
                 t = ss["localTime"]
                 if host not in newest or t > newest[host][0]:
                     newest[host] = (t, ss)
-        rows = []
-        for host, (_, ss) in sorted(newest.items()):
+        out = []
+        for host, (t, ss) in sorted(newest.items()):
             cache = ss["wiredTiger"]["cache"]
-            mx = cache["maximum bytes configured"]
-            used = cache["bytes currently in the cache"]
-            dirty = cache["tracked dirty bytes in the cache"]
-            rows.append([
-                host, self.member_shard.get(host, ""), self.member_state.get(host, ""), ss["version"],
-                f"{ss['uptime'] / 86400:.1f} d", human_bytes(mx), f"{100 * used / mx:.1f}%",
-                f"{100 * dirty / mx:.2f}%",
-                num(ss["wiredTiger"]["data-handle"]["connection data handles currently active"]),
-                num(ss["connections"]["current"]),
-            ])
+            out.append({
+                "host": host, "shard": self.member_shard.get(host), "state": self.member_state.get(host),
+                "version": ss["version"], "uptimeSec": ss["uptime"], "at": t,
+                "cacheMaxBytes": cache["maximum bytes configured"],
+                "cacheUsedBytes": cache["bytes currently in the cache"],
+                "cacheDirtyBytes": cache["tracked dirty bytes in the cache"],
+                "dataHandles": ss["wiredTiger"]["data-handle"]["connection data handles currently active"],
+                "connections": ss["connections"]["current"],
+            })
+        return out
+
+    def node_rows(self) -> List[List[Any]]:
+        rows = []
+        for n in self.node_state():
+            mx = n["cacheMaxBytes"]
+            rows.append([n["host"], n["shard"] or "", n["state"] or "", n["version"], f"{n['uptimeSec'] / 86400:.1f} d",
+                         human_bytes(mx), f"{100 * n['cacheUsedBytes'] / mx:.1f}%",
+                         f"{100 * n['cacheDirtyBytes'] / mx:.2f}%", num(n["dataHandles"]), num(n["connections"])])
         return rows
 
 
@@ -385,7 +397,8 @@ def query_shapes(caps: List[Capture]) -> List[Dict[str, Any]]:
     for host, (_, docs) in newest.items():
         for d in docs:
             k = _shape_key(d)
-            m = merged.setdefault(k, {"shape": d["_id"], "hosts": set(), "apps": set(), "readPreferences": set(),
+            m = merged.setdefault(k, {"shape": d["_id"], "queryShapeHash": d.get("queryShapeHash"),
+                                      "hosts": set(), "apps": set(), "readPreferences": set(),
                                       "execCount": 0, "entries": 0, "firstSeen": None, "latestSeen": None,
                                       **{f"{n}_sum": 0 for n in QS_DIST}, **{f"{n}_max": None for n in QS_DIST},
                                       **{f"{n}_n": 0 for n in QS_DIST + QS_COUNT}, **{n: 0 for n in QS_COUNT}})
@@ -395,17 +408,40 @@ def query_shapes(caps: List[Capture]) -> List[Dict[str, Any]]:
             m["execCount"] += d["execCount"]
             m["entries"] += d["entries"]
             for n in QS_DIST:
+                if f"{n}_n" not in d:
+                    continue  # captured before this metric was collected: stays "not reported"
                 m[f"{n}_sum"] += d[f"{n}_sum"]
                 m[f"{n}_n"] += d[f"{n}_n"]
                 if d.get(f"{n}_max") is not None:
                     m[f"{n}_max"] = d[f"{n}_max"] if m[f"{n}_max"] is None else max(m[f"{n}_max"], d[f"{n}_max"])
             for n in QS_COUNT:
+                if f"{n}_n" not in d:
+                    continue
                 m[n] += d[n]
                 m[f"{n}_n"] += d[f"{n}_n"]
             for f, fn in (("firstSeen", min), ("latestSeen", max)):
                 if d.get(f) is not None:
                     m[f] = d[f] if m[f] is None else fn(m[f], d[f])
     return list(merged.values())
+
+
+def visible_shapes(caps: List[Capture]) -> Tuple[List[Dict[str, Any]], int]:
+    """Merged query shapes minus those issued by mongo-survey itself (they carry its appName)."""
+    all_shapes = query_shapes(caps)
+    shapes = [s for s in all_shapes if not (s["apps"] and all(a.startswith("mongo-survey/") for a in s["apps"]))]
+    return shapes, len(all_shapes) - len(shapes)
+
+
+def index_verdict(u: Dict[str, Any]) -> str:
+    """unused: zero ops on every member that should have answered; unknown: zero ops seen,
+    but coverage incomplete; secondary_only: used, never on a primary; required: _id_."""
+    if u["name"] == "_id_":
+        return "required"
+    if u["ops"] == 0:
+        return "unknown" if u["incomplete"] else "unused"
+    if u["primaryOps"] == 0 and u["secondaryOps"] > 0:
+        return "secondary_only"
+    return "used"
 
 
 def _metric(m: Dict[str, Any], name: str) -> Optional[float]:
@@ -425,10 +461,7 @@ def _ratio(a: Optional[float], b: Optional[float]) -> Optional[float]:
 
 
 def render_query_stats(caps: List[Capture], top: int) -> List[str]:
-    all_shapes = query_shapes(caps)
-    # Leave out queries issued by mongo-survey itself (they carry its appName).
-    shapes = [s for s in all_shapes if not (s["apps"] and all(a.startswith("mongo-survey/") for a in s["apps"]))]
-    own = len(all_shapes) - len(shapes)
+    shapes, own = visible_shapes(caps)
     out: List[str] = []
     hosts = {h for c in caps for h in c.query_stats}
     out.append("\n## Query shapes ($queryStats)\n")
@@ -580,19 +613,33 @@ def render(paths: List[str], top: int = 20, full_lists: bool = False) -> str:
     out.extend(render_query_stats(caps, top))
 
     usage = a.index_usage()
-    unused = [u for u in usage if u["ops"] == 0 and not u["incomplete"] and u["name"] != "_id_"]
-    unknown = [u for u in usage if u["ops"] == 0 and u["incomplete"] and u["name"] != "_id_"]
-    sec_only = [u for u in usage if u["primaryOps"] == 0 and u["secondaryOps"] > 0]
+    unused = [u for u in usage if index_verdict(u) == "unused"]
+    unknown = [u for u in usage if index_verdict(u) == "unknown"]
+    sec_only = [u for u in usage if index_verdict(u) == "secondary_only"]
     out.append("\n## Index usage\n")
     out.append(f"{len(usage)} indexes observed. Ops are $indexStats counters since each member's "
                "restart or the index's creation (the `since` column is the newest such start, i.e. the "
                "shortest observation window). $indexStats counts query use only: an index can show cache "
                "activity from writes (index maintenance) and still have zero ops. Unique and TTL indexes "
                "do work that $indexStats does not count; check the flags column before dropping.\n\n")
-    out.append(f"### Unused on every member ({len(unused)})\n")
-    rows, note = _capped([[u["ns"], u["name"], human_bytes(u["size"]), u["hosts"], u["since"], _flags(u["spec"])]
-                          for u in sorted(unused, key=lambda u: -(u["size"] or 0))], list_limit)
-    out.append(table(["namespace", "index", "size", "members", "observed since", "flags"], rows) + note)
+    started = max(c.header["startedAt"] for c in caps)
+    for u in unused:
+        u["days"] = (started - u["since"]).total_seconds() / 86400
+    settled = [u for u in unused if u["days"] >= MIN_OBSERVATION_DAYS]
+    recent = [u for u in unused if u["days"] < MIN_OBSERVATION_DAYS]
+    out.append(f"### Unused on every member for at least {MIN_OBSERVATION_DAYS} days ({len(settled)})\n")
+    rows, note = _capped([[u["ns"], u["name"], human_bytes(u["size"]), u["hosts"], f"{u['days']:,.0f}", _flags(u["spec"])]
+                          for u in sorted(settled, key=lambda u: -(u["size"] or 0))], list_limit)
+    out.append(table(["namespace", "index", "size", "members", "days observed", "flags"], rows) + note)
+    if recent:
+        out.append(f"\n### Zero ops, but counters too recent to judge ({len(recent)}, "
+                   f"{human_bytes(sum(u['size'] or 0 for u in recent))})\n")
+        out.append(f"A member holding these restarted (or the index was built) less than {MIN_OBSERVATION_DAYS} days "
+                   "before the capture, so its counters cover only that time. Collect again after a full business "
+                   "cycle before acting on them.\n\n")
+        rows, note = _capped([[u["ns"], u["name"], human_bytes(u["size"]), u["hosts"], f"{u['days']:,.1f}", _flags(u["spec"])]
+                              for u in sorted(recent, key=lambda u: -(u["size"] or 0))], list_limit)
+        out.append(table(["namespace", "index", "size", "members", "days observed", "flags"], rows) + note)
     if unknown:
         out.append(f"\n### Zero ops but coverage incomplete — not safe to judge ({len(unknown)})\n")
         rows, note = _capped([[u["ns"], u["name"], u["hosts"]] for u in unknown], list_limit)
@@ -624,3 +671,120 @@ def _flags(spec: Dict[str, Any]) -> str:
     if "expireAfterSeconds" in spec:
         f.append(f"TTL {spec['expireAfterSeconds']}s")
     return ", ".join(f)
+
+
+# ----------------------------------------------------------------------------- JSON summary
+
+JSON_SCHEMA_VERSION = 1
+
+
+def summary(paths: List[str]) -> Dict[str, Any]:
+    """The report as data (every row, no top-N cut): for tools and agents.
+
+    Units are in the key names (Bytes, Bps = bytes/s, PerSec, Ms, Sec). A metric
+    that the source did not report is null, never 0.
+    """
+    from . import __version__
+
+    caps = [load(p) for p in paths]
+    a = Analysis(caps)
+    captures, coverage, errors = [], [], []
+    for c in caps:
+        h, name = c.header, os.path.basename(c.path)
+        captures.append({
+            "file": name, "command": h["command"], "startedAt": h["startedAt"], "toolVersion": h.get("toolVersion"),
+            "topology": h["summary"]["topology"], "version": h["summary"]["version"],
+            "isAtlas": h["summary"]["atlas"]["isAtlas"], "access": h["summary"]["access"]["mode"],
+            "members": h["summary"]["members"], "namespaces": h["summary"]["namespaces"],
+            "cacheDurationSec": h["options"]["cache_duration"], "cacheIntervalSec": h["options"]["cache_interval"],
+            "complete": c.footer is not None, "errorCount": len(c.footer["errors"]) if c.footer else None,
+        })
+        if c.footer is None:
+            continue
+        cov = c.footer["coverage"]
+        for kind, k in cov["byKind"].items():
+            coverage.append({"capture": name, "kind": kind, "covered": k["covered"], "expected": k["expected"],
+                             "missingHosts": [g["host"] for g in k["gaps"]]})
+        coverage.append({"capture": name, "kind": "indexstats_per_namespace",
+                         "incompleteNamespaces": [g["ns"] for g in cov["indexStatsNamespaceGaps"]]})
+        for e in c.footer["errors"]:
+            err = e.get("error") or {}
+            errors.append({"capture": name, "command": f"{e['section']}/{e['subsection']}", "host": e.get("host"),
+                           "code": err.get("code"), "codeName": err.get("codeName") or err.get("type"),
+                           "message": (err.get("message") or "")[:300]})
+
+    def ms_avg(r):
+        return None if not r["reads"].delta else r["readLat"].delta / r["reads"].delta / 1000
+
+    heat = [{"ns": r["ns"], "members": len(r["hosts"]), "inCacheBytes": r["inCache"],
+             "readIntoCacheBps": r["read"].per_sec, "writtenFromCacheBps": r["write"].per_sec,
+             "pagesRequestedPerSec": r["pages"].per_sec, "readsPerSec": r["reads"].per_sec,
+             "writesPerSec": r["writes"].per_sec, "avgReadLatencyMs": ms_avg(r),
+             "collScansPerSec": r["scans"].per_sec}
+            for r in a.collection_rates()]
+    iheat = [{"ns": r["ns"], "index": r["name"], "inCacheBytes": r["inCache"], "readIntoCacheBps": r["read"].per_sec,
+              "writtenFromCacheBps": r["write"].per_sec, "pagesRequestedPerSec": r["pages"].per_sec}
+             for r in a.index_cache_rates()]
+    started = max(c.header["startedAt"] for c in caps)
+    indexes = [{"ns": u["ns"], "index": u["name"], "key": u["key"], "verdict": index_verdict(u),
+                "sizeBytes": u["size"], "ops": u["ops"], "opsInWindow": u["windowOps"], "primaryOps": u["primaryOps"],
+                "secondaryOps": u["secondaryOps"], "membersReporting": u["hosts"], "usedOn": u["usedOn"],
+                "countingSince": u["since"], "coverageComplete": not u["incomplete"],
+                "observedDays": round((started - u["since"]).total_seconds() / 86400, 2) if u["since"] else None,
+                "unique": bool(u["spec"].get("unique")), "sparse": bool(u["spec"].get("sparse")),
+                "hidden": bool(u["spec"].get("hidden")), "partial": "partialFilterExpression" in u["spec"],
+                "ttlSeconds": u["spec"].get("expireAfterSeconds")}
+               for u in a.index_usage()]
+    shapes, own = visible_shapes(caps)
+    qs = [{"ns": f"{s['shape'].get('cmdNs', {}).get('db')}.{s['shape'].get('cmdNs', {}).get('coll')}",
+           "command": s["shape"].get("command"), "queryShapeHash": s["queryShapeHash"], "shape": s["shape"],
+           "execCount": s["execCount"],
+           "totalExecSec": s["totalExecMicros_sum"] / 1e6,
+           "avgExecMs": s["totalExecMicros_sum"] / s["execCount"] / 1000 if s["execCount"] else None,
+           "maxExecMs": None if s["totalExecMicros_max"] is None else s["totalExecMicros_max"] / 1000,
+           "docsReturned": s["docsReturned_sum"], "docsExamined": _metric(s, "docsExamined"),
+           "keysExamined": _metric(s, "keysExamined"), "apps": sorted(s["apps"]),
+           "readPreferences": sorted(s["readPreferences"]), "hosts": len(s["hosts"]),
+           "firstSeen": s["firstSeen"], "latestSeen": s["latestSeen"]}
+          for s in sorted(shapes, key=lambda s: -s["totalExecMicros_sum"])]
+    return {
+        "tool": "mongo-survey", "reportSchemaVersion": JSON_SCHEMA_VERSION, "reportToolVersion": __version__,
+        "captures": captures, "coverage": coverage, "errors": errors,
+        "nodes": a.node_state(),
+        "collections": [{**{k: o[k] for k in ("ns", "count", "size", "storageSize", "totalIndexSize", "freeStorageSize",
+                                              "compressor")}, "shardsWithData": sorted(o["shards"])}
+                        for o in a.collection_sizes()],
+        "collectionHeat": sorted(heat, key=lambda r: -(r["readIntoCacheBps"] or 0)),
+        "indexHeat": sorted(iheat, key=lambda r: -(r["readIntoCacheBps"] or 0)),
+        "indexes": indexes,
+        "queryStats": {"collected": any(c.query_stats for c in caps),
+                       "hashedIdentifiers": any(c.query_stats_hashed for c in caps),
+                       "excludedOwnShapes": own, "shapes": qs},
+        "counterResets": a.resets,
+    }
+
+
+def _iso_dates(v: Any) -> Any:
+    if isinstance(v, dt.datetime):
+        if v.tzinfo is None:
+            v = v.replace(tzinfo=dt.timezone.utc)
+        return v.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{v.microsecond // 1000:03d}Z"
+    if isinstance(v, dict):
+        return {k: _iso_dates(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_iso_dates(x) for x in v]
+    return v
+
+
+def write_summary(paths: List[str], out_path: str) -> None:
+    import json
+    from bson import json_util
+    from bson.json_util import JSONMode, JSONOptions
+
+    doc = _iso_dates(summary(paths))
+    # Dates are ISO-8601 UTC strings; any other BSON-specific value (inside a query shape) stays
+    # relaxed Extended JSON.
+    text = json_util.dumps(doc, json_options=JSONOptions(json_mode=JSONMode.RELAXED), indent=1)
+    json.loads(text)  # must be valid JSON for any consumer
+    with open(out_path, "w") as f:
+        f.write(text + "\n")

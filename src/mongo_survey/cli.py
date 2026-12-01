@@ -25,7 +25,15 @@ def _add_connection_args(p: argparse.ArgumentParser) -> None:
     g = p.add_argument_group("connection")
     g.add_argument("--uri", help="MongoDB connection string (prefer --uri-file or MONGODB_URI so the "
                                  "password stays out of shell history)")
-    g.add_argument("--uri-file", help="file containing the connection string")
+    g.add_argument("--uri-file", help="file containing the connection string; may be a notes file "
+                                      "holding several, with --uri-host to pick one")
+    g.add_argument("--uri-host", help="with --uri-file: use the connection string whose host (SRV name, "
+                                      "or one of its listed hosts) is exactly this")
+    g.add_argument("--list-uris", action="store_true",
+                   help="list the connection strings in --uri-file, passwords masked, and exit")
+    g.add_argument("--srv-dns", metavar="IP",
+                   help="resolve mongodb+srv:// through this DNS server (for resolvers that "
+                        "don't answer SRV queries, e.g. some VPNs)")
     g.add_argument("--timeout-ms", type=int, default=15000, help="server selection / connect timeout")
 
 
@@ -103,6 +111,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("report", help="Markdown summary of capture file(s)")
     p.add_argument("files", nargs="+")
     p.add_argument("--top", type=int, default=20, help="rows per ranking table (default 20)")
+    p.add_argument("--json", metavar="PATH",
+                   help="also write the full report as JSON (every row, no top-N cut) for tools and agents")
     p.add_argument("--full-lists", action="store_true",
                    help="list every unused / secondary-only index (default: largest 5 x --top)")
     return parser
@@ -121,6 +131,28 @@ def _keep_awake() -> None:
     logging.getLogger("mongo-survey").info("holding a caffeinate -i assertion for this run (macOS)")
 
 
+def _connection_error(conn, exc) -> str:
+    """One readable line per failure kind instead of pymongo's topology dump."""
+    msg = str(exc).split(", Timeout:")[0]
+    try:
+        servers = list(conn.seed.topology_description.server_descriptions().values())
+    except Exception:  # noqa: BLE001 - only used to enrich the message
+        servers = []
+    if not servers:
+        return f"error: cannot connect: {msg}"
+    from pymongo.server_type import SERVER_TYPE
+
+    answered = [s for s in servers if s.server_type != SERVER_TYPE.Unknown]
+    failed = [s for s in servers if s.error is not None]
+    kinds = sorted({type(s.error).__name__ for s in failed})
+    hint = ""
+    if not answered and failed and all("timed out" in str(s.error) for s in failed):
+        hint = ("\nConnections time out: usually this machine's IP is not on the cluster's access list, "
+                "or a firewall/VPN blocks the port. Check with: nc -z <host> <port>")
+    return (f"error: cannot connect: {len(answered)} of {len(servers)} seed host(s) answered, "
+            f"{len(failed)} failed ({', '.join(kinds) or 'no error yet'}). First error: {msg}" + hint)
+
+
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
@@ -131,11 +163,20 @@ def main(argv=None) -> int:
 
     if args.command == "report":
         from .report import render
+        from .report import write_summary
         sys.stdout.write(render(args.files, top=args.top, full_lists=args.full_lists))
+        if args.json:
+            write_summary(args.files, args.json)
         return 0
 
-    from .connection import Connector, read_uri
+    from .connection import Connector, list_uris, read_uri
     from .survey import Options, run
+
+    if args.list_uris:
+        if not args.uri_file:
+            raise SystemExit("error: --list-uris needs --uri-file")
+        print(list_uris(args.uri_file))
+        return 0
 
     if args.cache_interval <= 0 if hasattr(args, "cache_interval") else False:
         raise SystemExit("error: --cache-interval must be > 0")
@@ -162,14 +203,14 @@ def main(argv=None) -> int:
     from pymongo.errors import ConnectionFailure, PyMongoError
 
     _keep_awake()
-    conn = Connector(read_uri(args.uri, args.uri_file), timeout_ms=args.timeout_ms)
+    conn = Connector(read_uri(args.uri, args.uri_file, args.uri_host), timeout_ms=args.timeout_ms,
+                     srv_dns=args.srv_dns)
     try:
         return run(conn, opts)
     except ConnectionFailure as exc:
         if args.verbose:
             raise
-        msg = str(exc).split(", Timeout:")[0]
-        raise SystemExit(f"error: cannot connect: {msg}")
+        raise SystemExit(_connection_error(conn, exc))
     except PyMongoError as exc:
         if args.verbose:
             raise
