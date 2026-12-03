@@ -68,9 +68,10 @@ def test_render_end_to_end(tmp_path):
     assert "2.0 KB/s" in md
     # reads: 2 members x 10 ops/s, avg latency 1 ms
     assert "| app.c | 20.0 | 0.0 | 1.00 |" in md
-    # a_1 has zero ops on both members and full coverage -> unused
-    unused = md.split("### Unused on every member")[1].split("###")[0]
-    assert "a_1" in unused
+    # a_1 has zero ops on both members and full coverage, but its counters started at T0,
+    # the same instant as the capture: too recent to call unused.
+    assert "a_1" not in md.split("### Unused on every member")[1].split("###")[0]
+    assert "a_1" in md.split("counters too recent to judge")[1].split("###")[0]
 
 
 def test_secondary_only_index(tmp_path):
@@ -90,6 +91,26 @@ def test_secondary_only_index(tmp_path):
     sec = md.split("### Used only on secondaries")[1].split("###")[0]
     assert "b_1" in sec and "s:1" in sec
     assert "b_1" not in md.split("### Unused on every member")[1].split("###")[0]
+
+
+def test_unused_needs_enough_observation_time(tmp_path):
+    path = str(tmp_path / "cap.jsonl")
+    w = CaptureWriter(path, compress=False)
+    w.write({"type": "header", "command": "collect", "startedAt": T0 + dt.timedelta(days=30),
+             "options": {"cache_duration": 0, "cache_interval": 10},
+             "summary": {"version": "8.0.0", "topology": "replset", "atlas": {"isAtlas": False},
+                         "members": 1, "namespaces": 1, "access": {"mode": "direct"}},
+             "topology": {"shards": {"rs0": [{"host": "p:1", "state": "PRIMARY"}]}, "configServers": []}})
+    old = _idx("p:1", "old_1", 0)                                  # counting since T0: 30 days
+    new = _idx("p:1", "new_1", 0)
+    new["accesses"]["since"] = T0 + dt.timedelta(days=29)          # 1 day
+    w.record("indexstats", "start", [old, new], ns="app.c")
+    w.write({"type": "footer", "coverage": {"byKind": {}, "indexStatsNamespaceGaps": []}, "errors": []})
+    w.close()
+    md = render([path])
+    settled = md.split("### Unused on every member")[1].split("###")[0]
+    assert "old_1" in settled and "new_1" not in settled
+    assert "new_1" in md.split("counters too recent to judge")[1]
 
 
 def _qs(shape, execs, us, hash_=None):
@@ -128,3 +149,41 @@ def test_query_shapes_merge_across_hosts_and_keep_field_order(tmp_path):
     assert shapes["['x', 'y']"]["hosts"] == {"m1:1", "m2:1"}
     md = render([path])
     assert "not reported by this server version" in md  # docsExamined missing -> not shown as 0
+
+
+def test_summary_json_verdicts_and_nulls(tmp_path):
+    import json
+    from mongo_survey.report import summary, write_summary
+    path = str(tmp_path / "cap.jsonl.gz")
+    w = CaptureWriter(path, compress=True)
+    members = [{"host": "p:1", "state": "PRIMARY"}, {"host": "s:1", "state": "SECONDARY"}]
+    w.write({"type": "header", "command": "collect", "startedAt": T0, "toolVersion": "0.0.0",
+             "options": {"cache_duration": 20, "cache_interval": 10},
+             "summary": {"version": "7.0.0", "topology": "replset", "atlas": {"isAtlas": False},
+                         "members": 2, "namespaces": 1, "access": {"mode": "direct"}},
+             "topology": {"shards": {"rs0": members}, "configServers": []}})
+    for sample, secs in enumerate((0, 10, 20)):
+        for host in ("p:1", "s:1"):
+            w.record("collstats", "full", [_cs("app.c", host, at(secs), read=1000 * secs, inc=5,
+                                               ops=10 * secs, idx_read=100 * secs)], sample=sample)
+    for host, ops in (("p:1", {"_id_": 3, "a_1": 0, "b_1": 0}), ("s:1", {"_id_": 0, "a_1": 0, "b_1": 4})):
+        w.record("indexstats", "start", [_idx(host, n, o) for n, o in ops.items()], ns="app.c")
+    w.record("querystats", "shapes", [_qs({"cmdNs": {"db": "app", "coll": "c"}, "command": "find"}, 4, 4000)],
+             host="p:1")
+    w.write({"type": "footer", "coverage": {"byKind": {"collstats_full": {"covered": 2, "expected": 2, "gaps": []}},
+                                            "indexStatsNamespaceGaps": []}, "errors": []})
+    w.close()
+    d = summary([path])
+    v = {(i["index"]): i["verdict"] for i in d["indexes"]}
+    assert v == {"_id_": "required", "a_1": "unused", "b_1": "secondary_only"}
+    heat = d["collectionHeat"][0]
+    assert heat["readIntoCacheBps"] == 2000 and heat["readsPerSec"] == 20
+    shape = d["queryStats"]["shapes"][0]
+    assert shape["execCount"] == 4 and shape["avgExecMs"] == 1.0
+    assert shape["docsExamined"] is None          # not reported by 7.0: null, never 0
+    out = tmp_path / "r.json"
+    write_summary([path], str(out))
+    j = json.loads(out.read_text())
+    assert j["reportSchemaVersion"] == 1
+    assert j["captures"][0]["startedAt"] == "2026-01-01T00:00:00.000Z"   # dates are plain ISO strings
+    assert j["indexes"][0]["countingSince"] == "2026-01-01T00:00:00.000Z"

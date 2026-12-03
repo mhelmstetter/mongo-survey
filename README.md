@@ -46,6 +46,11 @@ the summary yourself:
 mongo-survey report mongo-survey-*.jsonl.gz > report.md
 ```
 
+Add `--json report.json` (0.2.0+) to also get the full report as data, for tools and agents:
+every collection, index (with a verdict: `unused`, `secondary_only`, `unknown`, `used`,
+`required`) and query shape, with no top-N cut. Units are in the key names, and a metric the server
+did not report is `null`, never 0.
+
 ## What it collects
 
 - **Cluster and node configuration.** Topology, replica set configs and member states, sharding
@@ -134,6 +139,9 @@ namespace count described below.
 | `--workers` | 4 | concurrent commands |
 | `--batch-size` | 500 | namespaces per `$_internalAllCollectionStats` call |
 | `--out` / `--no-compress` | `.` / gzip | output location / plain `.jsonl` |
+| `--uri-host HOST` (0.2.0+) | | `--uri-file` may be a notes file holding several connection strings; pick the one whose host (SRV name, or one listed host) is exactly `HOST`. With several and no `--uri-host`, the run stops and lists them with passwords masked |
+| `--list-uris` (0.2.0+) | | list the connection strings in `--uri-file`, passwords masked, and exit |
+| `--srv-dns IP` (0.2.0+) | system resolver | resolve `mongodb+srv://` through this DNS server, for resolvers (some VPNs) that don't answer SRV queries. SRV targets must share the cluster's domain |
 | `--no-query-stats` | off | skip `$queryStats` |
 | `--query-stats-hmac` | off | hash identifiers in `$queryStats` output (needs `queryStatsReadTransformed`, included in `clusterMonitor`) |
 | `--include-auth` | off | also capture `usersInfo`/`rolesInfo` (user names; needs `viewUser`/`viewRole`) |
