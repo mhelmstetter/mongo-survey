@@ -92,11 +92,12 @@ def collect(w: CaptureWriter, conn, hosts: List[str], hmac_key: Optional[Binary]
         if rate_limit == 0:
             log.warning("%s: internalQueryStatsRateLimit is 0, so query stats are not being recorded", host)
         try:
-            # $queryStats must run entirely on the process that owns the store, so the
-            # $group must not be allowed to spill to disk (Atlas enables
-            # allowDiskUseByDefault, hence the explicit False). The grouped result is
-            # small: one document per query shape.
-            docs = list(conn.direct(host).admin.aggregate(pl, allowDiskUse=False))
+            # The grouped result is small (one document per query shape), but the $group
+            # holds every full shape as its key, which passes the 100 MB in-memory limit
+            # on busy clusters (seen on Atlas 8.0 replica sets with ~700 namespaces). A
+            # direct connection keeps the whole pipeline on this process, so spilling is
+            # safe; verified against 8.0.13 with a forced spill.
+            docs = list(conn.direct(host).admin.aggregate(pl, allowDiskUse=True))
         except PyMongoError as exc:
             w.record(SECTION, "shapes", None, error=describe_error(exc), host=host,
                      command={"aggregate": 1, "pipeline": shown}, start=start, end=utcnow(), role=role)

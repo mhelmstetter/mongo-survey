@@ -19,7 +19,7 @@ built-in roles `clusterMonitor` and `readAnyDatabase` (both on `admin`). No writ
 **2. Install** (Python 3.9+):
 
 ```bash
-pipx install git+https://github.com/mhelmstetter/mongo-survey@v0.1.0
+pipx install git+https://github.com/mhelmstetter/mongo-survey@v0.2.0
 ```
 
 **3. Save the connection string in a file** so the password stays out of shell history:
@@ -77,6 +77,10 @@ did not report is `null`, never 0.
   per-collection operation counts and latencies (the counters behind the `top` command) and
   collection-scan counts. The differences between samples show which collections and indexes
   take up the cache, which churn it, and which carry the reads, writes and collection scans.
+  The report also ranks the counters' totals since each table's data handle was opened, usually
+  the member's restart. It shows how many idle handles the sweep server closed (which resets a
+  table's counters) and how much of each member's own `bytes read into cache` the per-table totals
+  still account for.
 
 ## How it works
 
@@ -97,14 +101,14 @@ did not report is `null`, never 0.
 Requires Python 3.9+ on the machine you run it from, and MongoDB 7.0+ on the cluster.
 
 ```bash
-pipx install git+https://github.com/mhelmstetter/mongo-survey@v0.1.0     # or: uv tool install git+https://github.com/mhelmstetter/mongo-survey@v0.1.0
+pipx install git+https://github.com/mhelmstetter/mongo-survey@v0.2.0     # or: uv tool install git+https://github.com/mhelmstetter/mongo-survey@v0.2.0
 ```
 
 Or, with nothing installed but `python3`, use the single-file release:
 
 ```bash
-curl -LO https://github.com/mhelmstetter/mongo-survey/releases/download/v0.1.0/mongo-survey.pyz
-curl -LO https://github.com/mhelmstetter/mongo-survey/releases/download/v0.1.0/mongo-survey.pyz.sha256
+curl -LO https://github.com/mhelmstetter/mongo-survey/releases/download/v0.2.0/mongo-survey.pyz
+curl -LO https://github.com/mhelmstetter/mongo-survey/releases/download/v0.2.0/mongo-survey.pyz.sha256
 shasum -a 256 -c mongo-survey.pyz.sha256
 python3 mongo-survey.pyz --help
 ```
