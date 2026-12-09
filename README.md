@@ -77,6 +77,10 @@ did not report is `null`, never 0.
   per-collection operation counts and latencies (the counters behind the `top` command) and
   collection-scan counts. The differences between samples show which collections and indexes
   take up the cache, which churn it, and which carry the reads, writes and collection scans.
+  The report also ranks the counters' totals since each table's data handle was opened, usually
+  the member's restart. It shows how many idle handles the sweep server closed (which resets a
+  table's counters) and how much of each member's own `bytes read into cache` the per-table totals
+  still account for.
 
 ## How it works
 

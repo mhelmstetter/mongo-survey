@@ -32,7 +32,8 @@ def _cs(ns, host, t, read, inc, ops, idx_read):
                     "freeStorageSize": 0, "indexSizes": {"_id_": 50, "a_1": 50}},
         "blockCompressor": "snappy",
         "wiredTiger": {"cache": {"bytes read into cache": read, "bytes currently in the cache": inc,
-                                 "bytes written from cache": 0, "pages requested from the cache": 0}},
+                                 "bytes written from cache": 0, "pages requested from the cache": 0,
+                                 "pages read into cache": read // 100}},
         "indexes": [{"name": "a_1", "cache": {"bytes read into cache": idx_read,
                                               "bytes currently in the cache": 1,
                                               "bytes written from cache": 0,
@@ -187,3 +188,47 @@ def test_summary_json_verdicts_and_nulls(tmp_path):
     assert j["reportSchemaVersion"] == 1
     assert j["captures"][0]["startedAt"] == "2026-01-01T00:00:00.000Z"   # dates are plain ISO strings
     assert j["indexes"][0]["countingSince"] == "2026-01-01T00:00:00.000Z"
+
+
+def _ss(host, read, closed):
+    return {"version": "8.0.0", "uptime": 86400 * 2, "localTime": T0,
+            "connections": {"current": 1},
+            "wiredTiger": {"cache": {"maximum bytes configured": 10_000, "bytes currently in the cache": 1,
+                                     "tracked dirty bytes in the cache": 0, "bytes read into cache": read},
+                           "data-handle": {"connection data handles currently active": 3,
+                                           "connection sweep dhandles closed": closed}}}
+
+
+def test_cumulative_totals_and_node_share(tmp_path):
+    from mongo_survey.report import summary
+    path = str(tmp_path / "cap.jsonl")
+    w = CaptureWriter(path, compress=False)
+    members = [{"host": h, "state": s} for h, s in (("p:1", "PRIMARY"), ("s:1", "SECONDARY"))]
+    w.write({"type": "header", "command": "collect", "startedAt": T0,
+             "options": {"cache_duration": 10, "cache_interval": 10},
+             "summary": {"version": "8.0.0", "topology": "replset", "atlas": {"isAtlas": False},
+                         "members": 2, "namespaces": 1, "access": {"mode": "direct"}},
+             "topology": {"shards": {"rs0": members}, "configServers": []}})
+    w.record("node", "serverStatus", _ss("p:1", read=50_000, closed=0), host="p:1")
+    w.record("node", "serverStatus", _ss("s:1", read=200_000, closed=7), host="s:1")
+    for sample, secs in enumerate((0, 10)):
+        # cumulative: the newest sample counts, earlier ones are not added
+        w.record("collstats", "full", [_cs("app.c", "p:1", at(secs), read=40_000 + secs, inc=5, ops=1, idx_read=10_000)],
+                 sample=sample)
+        w.record("collstats", "full", [_cs("app.c", "s:1", at(secs), read=90_000 + secs, inc=5, ops=1, idx_read=10_000)],
+                 sample=sample)
+    w.write({"type": "footer", "coverage": {"byKind": {}, "indexStatsNamespaceGaps": []}, "errors": []})
+    w.close()
+
+    cum = summary([path])["cacheCumulative"]
+    c = cum["collections"][0]
+    assert c["readIntoCacheBytes"] == 40_010 + 90_010
+    assert c["readIntoCachePrimaryBytes"] == 40_010 and c["readIntoCacheSecondariesBytes"] == 90_010
+    # storage.size is 1000 on each member: (40.01 + 90.01) / 2
+    assert c["readPerMemberSizeMultiple"] == (40.01 + 90.01) / 2
+    nodes = {n["host"]: n for n in cum["nodes"]}
+    assert nodes["p:1"]["tablesShareOfNode"] == (40_010 + 10_000) / 50_000
+    assert nodes["s:1"]["sweepDhandlesClosed"] == 7 and nodes["s:1"]["tablesShareOfNode"] == 100_010 / 200_000
+    assert cum["indexes"][0]["readIntoCacheBytes"] == 20_000
+    md = render([path])
+    assert "## Cache reads since the handle opened" in md and "| p:1 | PRIMARY | 2.0 d | 0 |" in md

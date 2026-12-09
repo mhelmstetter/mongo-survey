@@ -354,9 +354,75 @@ class Analysis:
                 "cacheUsedBytes": cache["bytes currently in the cache"],
                 "cacheDirtyBytes": cache["tracked dirty bytes in the cache"],
                 "dataHandles": ss["wiredTiger"]["data-handle"]["connection data handles currently active"],
+                "sweepDhandlesClosed": ss["wiredTiger"]["data-handle"]["connection sweep dhandles closed"],
+                "bytesReadIntoCache": cache[C_READ],
                 "connections": ss["connections"]["current"],
             })
         return out
+
+    # --- cumulative counters (since each table's data handle was opened)
+    def _latest_wt(self) -> Dict[Tuple[str, str], Dict[str, Any]]:
+        """Newest collstats document carrying WiredTiger stats per (ns, host), across captures."""
+        best: Dict[Tuple[str, str], Tuple[dt.datetime, Dict[str, Any]]] = {}
+        for c in self.caps:
+            for key, series in c.collstats.items():
+                full = [(t, d) for t, d in series if "wiredTiger" in d]
+                if full and (key not in best or full[-1][0] > best[key][0]):
+                    best[key] = full[-1]
+        return {k: v[1] for k, v in best.items()}
+
+    def cumulative(self) -> Dict[str, Any]:
+        """WiredTiger cache counters as totals rather than rates.
+
+        Data-source statistics live in the table's data handle, so they count from the
+        handle's last open: the member's restart, the table's creation, or a reopen after
+        the sweep server closed the handle as idle. `nodes[].sweepDhandlesClosed` says
+        whether any handle was closed; `nodes[].tablesShareOfNode` compares the sum over
+        tables with the member's own `bytes read into cache` (since restart), which is how
+        much of the node's reading the per-table totals still account for."""
+        latest = self._latest_wt()
+        per_host_tables: Dict[str, float] = defaultdict(float)
+        colls: Dict[str, Dict[str, Any]] = {}
+        idxs: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        for (ns, host), d in latest.items():
+            cache = d["wiredTiger"][CACHE]
+            primary = self.member_state.get(host) == "PRIMARY"
+            r = colls.setdefault(ns, {"ns": ns, "members": 0, "read": 0.0, "readPrimary": 0.0, "readSecondaries": 0.0,
+                                      "written": 0.0, "pagesRequested": 0.0, "pagesRead": 0.0, "inCache": 0.0,
+                                      "sizeMultiples": []})
+            r["members"] += 1
+            r["read"] += cache[C_READ]
+            r["readPrimary" if primary else "readSecondaries"] += cache[C_READ]
+            r["written"] += cache[C_WRITE]
+            r["pagesRequested"] += cache[C_PAGES]
+            r["pagesRead"] += cache["pages read into cache"]
+            r["inCache"] += cache[C_IN]
+            size = (d.get("storage") or {}).get("size")
+            if size:
+                r["sizeMultiples"].append(cache[C_READ] / size)
+            per_host_tables[host] += cache[C_READ]
+            for i in d.get("indexes") or []:
+                ic = i[CACHE]
+                x = idxs.setdefault((ns, i["name"]), {"ns": ns, "name": i["name"], "read": 0.0, "written": 0.0,
+                                                      "pagesRequested": 0.0, "inCache": 0.0})
+                x["read"] += ic[C_READ]
+                x["written"] += ic[C_WRITE]
+                x["pagesRequested"] += ic[C_PAGES]
+                x["inCache"] += ic[C_IN]
+                per_host_tables[host] += ic[C_READ]
+        nodes = []
+        for n in self.node_state():
+            tables = per_host_tables.get(n["host"])
+            nodes.append({"host": n["host"], "state": n["state"], "uptimeSec": n["uptimeSec"],
+                          "sweepDhandlesClosed": n["sweepDhandlesClosed"], "nodeReadIntoCacheBytes": n["bytesReadIntoCache"],
+                          "tablesReadIntoCacheBytes": tables,
+                          "tablesShareOfNode": None if tables is None or not n["bytesReadIntoCache"]
+                          else tables / n["bytesReadIntoCache"]})
+        for r in colls.values():
+            m = r.pop("sizeMultiples")
+            r["readPerMemberSizeMultiple"] = sum(m) / len(m) if m else None
+        return {"nodes": nodes, "collections": sorted(colls.values(), key=lambda r: -r["read"]),
+                "indexes": sorted(idxs.values(), key=lambda r: -r["read"])}
 
     def node_rows(self) -> List[List[Any]]:
         rows = []
@@ -610,6 +676,8 @@ def render(paths: List[str], top: int = 20, full_lists: bool = False) -> str:
                        num(r["pages"].per_sec, 1)]
                       for r in sorted(irates, key=lambda r: -(r["read"].per_sec or 0))[:top]]))
 
+    out.extend(render_cumulative(a.cumulative(), top))
+
     out.extend(render_query_stats(caps, top))
 
     usage = a.index_usage()
@@ -659,6 +727,42 @@ def render(paths: List[str], top: int = 20, full_lists: bool = False) -> str:
         out.append(f"\n_Note: {a.resets} counter decrease(s) (member restart between samples) were excluded "
                    "from rate calculations._\n")
     return "\n".join(out)
+
+
+def render_cumulative(cum: Dict[str, Any], top: int) -> List[str]:
+    out = [f"\n## Cache reads since the handle opened (cumulative, top {top})\n"]
+    if not cum["collections"]:
+        out.append("_No WiredTiger collection statistics in the capture._\n")
+        return out
+    out.append("WiredTiger's per-table counters as totals, summed across members. They count from when the table's "
+               "data handle was last opened: the member's restart, the table's creation, or a reopen after the sweep "
+               "server closed it as idle. The node table shows how many handles the sweep closed and how much of the "
+               "member's own `bytes read into cache` (since restart) the per-table totals still account for; near "
+               "100% means the totals cover the whole uptime. Bytes are uncompressed (in-memory) sizes.\n\n")
+    out.append(table(["member", "state", "uptime", "handles closed by sweep", "read into cache (node)",
+                      "per-table totals", "share of node"],
+                     [[n["host"], n["state"] or "", f"{n['uptimeSec'] / 86400:.1f} d", num(n["sweepDhandlesClosed"]),
+                       human_bytes(n["nodeReadIntoCacheBytes"]), human_bytes(n["tablesReadIntoCacheBytes"]),
+                       "—" if n["tablesShareOfNode"] is None else f"{n['tablesShareOfNode']:.0%}"]
+                      for n in cum["nodes"]]))
+    total = sum(r["read"] for r in cum["collections"])
+    out.append(f"\n### Collections by bytes read into cache (top {top})\n")
+    out.append("`× size` is bytes read into cache on a member divided by the collection's uncompressed data size on "
+               "that member, averaged over members: how many times over the collection was read back in. A small "
+               "collection with a very large multiple keeps getting evicted between reads.\n\n")
+    out.append(table(["namespace", "read into cache", "share", "primary", "secondaries", "× size", "written from cache",
+                      "pages read in", "in cache now"],
+                     [[r["ns"], human_bytes(r["read"]), f"{r['read'] / total:.1%}" if total else "—",
+                       human_bytes(r["readPrimary"]), human_bytes(r["readSecondaries"]),
+                       num(r["readPerMemberSizeMultiple"]), human_bytes(r["written"]), num(r["pagesRead"]),
+                       human_bytes(r["inCache"])] for r in cum["collections"][:top]]))
+    itotal = sum(r["read"] for r in cum["indexes"])
+    out.append(f"\n### Indexes by bytes read into cache (top {top})\n")
+    out.append(table(["namespace", "index", "read into cache", "share of index reads", "written from cache",
+                      "in cache now"],
+                     [[r["ns"], r["name"], human_bytes(r["read"]), f"{r['read'] / itotal:.1%}" if itotal else "—",
+                       human_bytes(r["written"]), human_bytes(r["inCache"])] for r in cum["indexes"][:top]]))
+    return out
 
 
 def _flags(spec: Dict[str, Any]) -> str:
@@ -756,11 +860,28 @@ def summary(paths: List[str]) -> Dict[str, Any]:
                         for o in a.collection_sizes()],
         "collectionHeat": sorted(heat, key=lambda r: -(r["readIntoCacheBps"] or 0)),
         "indexHeat": sorted(iheat, key=lambda r: -(r["readIntoCacheBps"] or 0)),
+        "cacheCumulative": _cumulative_json(a.cumulative()),
         "indexes": indexes,
         "queryStats": {"collected": any(c.query_stats for c in caps),
                        "hashedIdentifiers": any(c.query_stats_hashed for c in caps),
                        "excludedOwnShapes": own, "shapes": qs},
         "counterResets": a.resets,
+    }
+
+
+def _cumulative_json(cum: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "nodes": cum["nodes"],
+        "collections": [{"ns": r["ns"], "members": r["members"], "readIntoCacheBytes": r["read"],
+                         "readIntoCachePrimaryBytes": r["readPrimary"],
+                         "readIntoCacheSecondariesBytes": r["readSecondaries"],
+                         "readPerMemberSizeMultiple": r["readPerMemberSizeMultiple"],
+                         "writtenFromCacheBytes": r["written"], "pagesRequested": r["pagesRequested"],
+                         "pagesReadIntoCache": r["pagesRead"], "inCacheBytes": r["inCache"]}
+                        for r in cum["collections"]],
+        "indexes": [{"ns": r["ns"], "index": r["name"], "readIntoCacheBytes": r["read"],
+                     "writtenFromCacheBytes": r["written"], "pagesRequested": r["pagesRequested"],
+                     "inCacheBytes": r["inCache"]} for r in cum["indexes"]],
     }
 
 
